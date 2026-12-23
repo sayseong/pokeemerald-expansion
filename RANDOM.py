@@ -10,7 +10,7 @@ from datetime import datetime
 from collections import Counter
 
 # ============================================================
-# Pokeemerald Expansion Wild Randomizer V6.6 (Patched Full + High BST Audit)
+# Pokeemerald Expansion Wild Randomizer V6.7 (Base-Only Fixed)
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
@@ -176,7 +176,8 @@ PARADOX = {
 }
 
 FORM_EXCLUDE_TOKENS = (
-    "_HERO", "_ZERO", "_MEGA", "_PRIMAL", "_GIGANTAMAX", "_GMAX",
+    "_HERO", "_ZERO", "_MEGA", "_MEGA_X", "_MEGA_Y", "_MEGA_Z",
+    "_PRIMAL", "_GIGANTAMAX", "_GMAX",
     "_ETERNAMAX", "_ETERNAL", "_TOTEM", "_ASH", "_BATTLE_BOND",
     "_ORIGIN", "_THERIAN", "_INCARNATE", "_SKY", "_ZEN",
     "_LOW_KEY", "_AMPED", "_COMPLETE", "_UNBOUND", "_ALTERED",
@@ -259,7 +260,7 @@ SLOT_ENV_MAP = {
 # ------------------------------------------------------------
 
 def log(message):
-    print("[V6.6]", message, flush=True)
+    print("[V6.7]", message, flush=True)
 
 
 def read_text(path):
@@ -445,10 +446,18 @@ def parse_legend_flags(block):
     ))
 
 
+def is_form_like_species(name):
+    return any(tok in name for tok in FORM_SUFFIXES_FOR_BASE)
+
+
 def parse_evolution_targets(block):
     targets = set()
     for content in extract_all_macro_contents(block, "EVOLUTION"):
-        targets.update(re.findall(r"\bSPECIES_[A-Z0-9_]+\b", content))
+        for sp in re.findall(r"\bSPECIES_[A-Z0-9_]+\b", content):
+            # 方案 2：不把 Mega / Gmax / 地区形态 / 分支形态算作普通进化链目标
+            if is_form_like_species(sp):
+                continue
+            targets.add(sp)
     return targets
 
 
@@ -506,7 +515,7 @@ def build_species_catalog():
     if skipped_by_header:
         log(f"Skipped by species.h filter: {skipped_by_header}")
     log(f"Catalog entries: {len(catalog)} (legend/special flags={legend_flag_count})")
-    log(f"Evolution targets: {len(evolution_targets)}")
+    log(f"Evolution targets (base-chain): {len(evolution_targets)}")
 
     if not catalog:
         raise RuntimeError("没有解析到可用 Species 目录")
@@ -549,15 +558,15 @@ def is_excluded_species(name, info=None, filter_stats=None):
             filter_stats["explicit"] += 1
         return True
 
+    if EXCLUDE_SPECIAL_FORMS and is_special_form(name):
+        if filter_stats is not None:
+            filter_stats["form_token"] += 1
+        return True
+
     base = base_species_name(name)
     if base in EXCLUDED_SPECIES:
         if filter_stats is not None:
             filter_stats["explicit_base"] += 1
-        return True
-
-    if EXCLUDE_SPECIAL_FORMS and (is_special_form(name) or is_special_form(base)):
-        if filter_stats is not None:
-            filter_stats["form_token"] += 1
         return True
 
     if EXCLUDE_LEGENDARY and (name in LEGENDARY or base in LEGENDARY):
@@ -576,11 +585,11 @@ def is_excluded_species(name, info=None, filter_stats=None):
         if filter_stats is not None:
             filter_stats["paradox"] += 1
         return True
-    if EXCLUDE_SUB_FORMS and (is_sub_form(name) or is_sub_form(base)):
+    if EXCLUDE_SUB_FORMS and is_sub_form(name):
         if filter_stats is not None:
             filter_stats["sub_form"] += 1
         return True
-    if EXCLUDE_REGIONAL_FORMS and (is_regional_form(name) or is_regional_form(base)):
+    if EXCLUDE_REGIONAL_FORMS and is_regional_form(name):
         if filter_stats is not None:
             filter_stats["regional_form"] += 1
         return True
@@ -1113,8 +1122,8 @@ def print_high_bst_report(catalog_over, slot_hits, species_counts, threshold, sh
         log(f"High BST report exported to {export_path}")
 
 
-def collect_assigned_species(data, exclude_frlg=EXCLUDE_FRLG):
-    assigned = set()
+def collect_assigned_species_with_counts(data, exclude_frlg=EXCLUDE_FRLG):
+    counts = Counter()
 
     def _scan(obj, path_hint=""):
         if isinstance(obj, dict):
@@ -1132,7 +1141,7 @@ def collect_assigned_species(data, exclude_frlg=EXCLUDE_FRLG):
                 mons = iter_mons_list(obj.get(key))
                 for slot in mons:
                     if isinstance(slot, dict) and isinstance(slot.get("species"), str):
-                        assigned.add(slot["species"])
+                        counts[slot["species"]] += 1
 
             for k, v in obj.items():
                 if k not in SLOT_KEYS:
@@ -1142,11 +1151,19 @@ def collect_assigned_species(data, exclude_frlg=EXCLUDE_FRLG):
                 _scan(item, f"{path_hint}[{idx}]")
 
     _scan(data)
-    return assigned
+    return counts
 
 
 def print_unassigned_report(catalog, candidates, stats, data, show_limit=80, export_path=None):
-    assigned_set = set(stats["species"].keys()) if stats.get("species") else collect_assigned_species(data)
+    actual_counts = collect_assigned_species_with_counts(data, exclude_frlg=EXCLUDE_FRLG)
+    assigned_set = set(actual_counts.keys())
+
+    stat_keys = set(stats.get("species", {}).keys())
+    if stat_keys != assigned_set:
+        log(
+            f"WARN: stats 与实际 JSON 物种集合不一致 "
+            f"(only_in_stats={len(stat_keys - assigned_set)}, only_in_json={len(assigned_set - stat_keys)})"
+        )
 
     unassigned_candidates = sorted(set(candidates.keys()) - assigned_set)
     unassigned_water = [sp for sp in unassigned_candidates if "TYPE_WATER" in candidates[sp]["types"]]
@@ -1155,7 +1172,7 @@ def print_unassigned_report(catalog, candidates, stats, data, show_limit=80, exp
 
     print("\n========== UNASSIGNED SPECIES REPORT ==========")
     print(
-        f"Candidates total: {len(candidates)} | Assigned: {len(assigned_set)} "
+        f"Candidates total: {len(candidates)} | Assigned(JSON): {len(assigned_set)} "
         f"| Unassigned: {len(unassigned_candidates)}"
     )
     print(
@@ -1211,7 +1228,7 @@ def atomic_write_json(target_path, payload):
 # ------------------------------------------------------------
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V6.6")
+    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V6.7")
     parser.add_argument("--seed", type=int, default=RANDOM_SEED)
     parser.add_argument("--dry-run", action="store_true", default=DEFAULT_DRY_RUN)
     parser.add_argument("--report-limit", type=int, default=80)
