@@ -1,14 +1,16 @@
 import re
+import os
 import json
 import random
 import shutil
+import tempfile
 import argparse
 from pathlib import Path
 from datetime import datetime
 from collections import Counter
 
 # ============================================================
-# Pokeemerald Expansion Wild Randomizer V6.2
+# Pokeemerald Expansion Wild Randomizer V6.6 (Patched Full + High BST Audit)
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
@@ -33,14 +35,31 @@ EXCLUDE_SUB_FORMS = True
 EXCLUDE_REGIONAL_FORMS = False
 EXCLUDE_EVOLUTIONS = True
 
-# 钓鱼槽位是否只允许含 TYPE_WATER 的宝可梦
+# 高 BST 神兽/形态兜底过滤
+EXCLUDE_HIGH_BST_LEGEND_FALLBACK = True
+LEGEND_FALLBACK_MIN_BST = 580
+
+# 高 BST 检测与写盘拦截阈值（严格大于该值算超标）
+HIGH_BST_AUDIT_THRESHOLD = 580
+ABORT_ON_HIGH_BST_LEAK = False
+
+# 水系与钓鱼槽位硬过滤（只允许含 TYPE_WATER 的宝可梦）
+WATER_MONS_WATER_ONLY = True
 FISHING_WATER_ONLY = True
+# 开启后，水系/钓鱼槽位在回退时绝不退回全池（防止非水系混入）
+STRICT_WATER_ENV_LOCK = True
+# 写盘前审计：若水系/钓鱼槽位仍含非水系，则中止写入保护原文件
+ABORT_ON_WATER_LEAK = True
 
 # 同一张地图（整图）内，同一物种最多允许出现几次（0 表示不限制）
 MAX_DUP_PER_MAP = 1
 
 # 是否启用全局去重（优先选未在全表出现过的物种，耗尽后自动回退）
 PREFER_GLOBAL_UNIQUE = True
+
+# 全局频次软降权系数（0 表示关闭；越大越抑制单物种霸榜）
+GLOBAL_FREQ_PENALTY = 0.20
+MIN_WEIGHT_FLOOR = 0.05
 
 # 低等级槽位（max_level <= LOW_LEVEL_THRESHOLD）的 BST 上限（0 表示不限制）
 LOW_LEVEL_THRESHOLD = 6
@@ -49,7 +68,7 @@ LOW_LEVEL_MAX_BST = 430
 # 当 species.h 解析结果偏少或采用新版宏定义时，是否允许回退保留 species_info 中的合法条目
 ALLOW_CATALOG_FALLBACK = True
 
-# Exclude FireRed / LeafGreen exclusive maps when recognizable.
+# Exclude FireRed / LeafGreen / Sevii exclusive maps when recognizable.
 EXCLUDE_FRLG = True
 
 # Set to True to avoid changing existing data until reviewed.
@@ -64,6 +83,24 @@ EXCLUDED_SPECIES = {
     "SPECIES_EGG",
     "SPECIES_PIKACHU_PARTNER",
     "SPECIES_EEVEE_PARTNER",
+    "SPECIES_PALAFIN_ZERO",
+    "SPECIES_PALAFIN_HERO",
+    "SPECIES_ZACIAN_HERO",
+    "SPECIES_ZACIAN_CROWNED_SWORD",
+    "SPECIES_ZAMAZENTA_HERO",
+    "SPECIES_ZAMAZENTA_CROWNED_SHIELD",
+    "SPECIES_ZYGARDE_10_AURA_BREAK",
+    "SPECIES_ZYGARDE_10_POWER_CONSTRUCT",
+    "SPECIES_ZYGARDE_50_AURA_BREAK",
+    "SPECIES_ZYGARDE_50_POWER_CONSTRUCT",
+    "SPECIES_ZYGARDE_COMPLETE",
+    "SPECIES_NECROZMA_ULTRA",
+    "SPECIES_NECROZMA_DUSK_MANE",
+    "SPECIES_NECROZMA_DAWN_WINGS",
+    "SPECIES_XERNEAS_ACTIVE",
+    "SPECIES_XERNEAS_NEUTRAL",
+    "SPECIES_TOXEL",
+    "SPECIES_TOXTRICITY",
 }
 
 LEGENDARY = {
@@ -138,80 +175,34 @@ PARADOX = {
     "SPECIES_IRON_BOULDER", "SPECIES_IRON_CROWN",
 }
 
-SPECIAL_WORDS = (
-    "_MEGA",
-    "_PRIMAL",
-    "_GIGANTAMAX",
-    "_GMAX",
-    "_ETERNAMAX",
-    "_TOTEM",
-    "_ASH",
-    "_BATTLE_BOND",
-    "_ORIGIN",
-    "_THERIAN",
-    "_INCARNATE",
-    "_SKY",
-    "_ZEN",
-    "_LOW_KEY",
-    "_AMPED",
-    "_COMPLETE",
-    "_UNBOUND",
-    "_ALTERED",
-    "_RESOLUTE",
-    "_ORDINARY",
-    "_PARTNER",
-    "_COSPLAY",
-    "_CAP",
-    "_STAR",
-    "_BELLE",
-    "_LIBRE",
-    "_PHD",
-    "_POP_STAR",
-    "_PIROUETTE",
-    "_ARIA",
-    "_ZEN_MODE",
-    "_TERASTAL",
-    "_STELLAR",
+FORM_EXCLUDE_TOKENS = (
+    "_HERO", "_ZERO", "_MEGA", "_PRIMAL", "_GIGANTAMAX", "_GMAX",
+    "_ETERNAMAX", "_ETERNAL", "_TOTEM", "_ASH", "_BATTLE_BOND",
+    "_ORIGIN", "_THERIAN", "_INCARNATE", "_SKY", "_ZEN",
+    "_LOW_KEY", "_AMPED", "_COMPLETE", "_UNBOUND", "_ALTERED",
+    "_RESOLUTE", "_ORDINARY", "_PARTNER", "_COSPLAY", "_CAP",
+    "_STAR", "_BELLE", "_LIBRE", "_PHD", "_POP_STAR", "_PIROUETTE",
+    "_ARIA", "_ZEN_MODE", "_TERASTAL", "_STELLAR", "_CROWNED",
+    "_CROWNED_SWORD", "_CROWNED_SHIELD", "_ULTRA", "_DUSK_MANE",
+    "_DAWN_WINGS", "_AURA_BREAK", "_POWER_CONSTRUCT", "_ACTIVE",
+    "_NEUTRAL", "_10", "_50",
 )
 
+SPECIAL_WORDS = FORM_EXCLUDE_TOKENS
+
 SUB_FORM_WORDS = (
-    "_GORGING",
-    "_GULPING",
-    "_SOLO",
-    "_SCHOOL",
-    "_SUNNY",
-    "_RAINY",
-    "_SNOWY",
-    "_HEAT",
-    "_WASH",
-    "_FROST",
-    "_FAN",
-    "_MOW",
-    "_SPRING",
-    "_SUMMER",
-    "_AUTUMN",
-    "_WINTER",
-    "_GREEN",
-    "_BLUE",
-    "_YELLOW",
-    "_WHITE",
-    "_CURLY",
-    "_DROOPY",
-    "_STRETCHY",
-    "_EAST",
-    "_WEST",
-    "_NORMAL",
+    "_GORGING", "_GULPING", "_SOLO", "_SCHOOL", "_SUNNY", "_RAINY",
+    "_SNOWY", "_HEAT", "_WASH", "_FROST", "_FAN", "_MOW",
+    "_SPRING", "_SUMMER", "_AUTUMN", "_WINTER", "_GREEN", "_BLUE",
+    "_YELLOW", "_WHITE", "_CURLY", "_DROOPY", "_STRETCHY",
+    "_EAST", "_WEST", "_NORMAL",
+    "_AQUA", "_BLAZE", "_COMBAT",
+    "_RED_STRIPED", "_BLUE_STRIPED", "_WHITE_STRIPED",
 )
 
 REGIONAL_WORDS = (
-    "_ALOLA",
-    "_ALOLAN",
-    "_GALAR",
-    "_GALARIAN",
-    "_HISUI",
-    "_HISUIAN",
-    "_PALDEA",
-    "_PALDEAN",
+    "_ALOLA", "_ALOLAN", "_GALAR", "_GALARIAN",
+    "_HISUI", "_HISUIAN", "_PALDEA", "_PALDEAN",
 )
 
 FORM_SUFFIXES_FOR_BASE = tuple(
@@ -224,59 +215,35 @@ FORM_SUFFIXES_FOR_BASE = tuple(
 
 ENVIRONMENT_WEIGHTS = {
     "grass": {
-        "TYPE_GRASS": 5,
-        "TYPE_BUG": 4,
-        "TYPE_NORMAL": 3,
-        "TYPE_FLYING": 2,
-        "TYPE_POISON": 2,
-        "TYPE_FAIRY": 2,
+        "TYPE_GRASS": 5, "TYPE_BUG": 4, "TYPE_NORMAL": 3,
+        "TYPE_FLYING": 2, "TYPE_POISON": 2, "TYPE_FAIRY": 2,
     },
     "forest": {
-        "TYPE_GRASS": 5,
-        "TYPE_BUG": 5,
-        "TYPE_POISON": 3,
-        "TYPE_FLYING": 3,
-        "TYPE_DARK": 2,
+        "TYPE_GRASS": 5, "TYPE_BUG": 5, "TYPE_POISON": 3,
+        "TYPE_FLYING": 3, "TYPE_DARK": 2,
     },
     "cave": {
-        "TYPE_ROCK": 5,
-        "TYPE_GROUND": 5,
-        "TYPE_DARK": 3,
-        "TYPE_STEEL": 2,
-        "TYPE_GHOST": 2,
+        "TYPE_ROCK": 5, "TYPE_GROUND": 5, "TYPE_DARK": 3,
+        "TYPE_STEEL": 2, "TYPE_GHOST": 2,
     },
     "mountain": {
-        "TYPE_ROCK": 4,
-        "TYPE_GROUND": 3,
-        "TYPE_FLYING": 3,
-        "TYPE_FIGHTING": 2,
-        "TYPE_FIRE": 1,
+        "TYPE_ROCK": 4, "TYPE_GROUND": 3, "TYPE_FLYING": 3,
+        "TYPE_FIGHTING": 2, "TYPE_FIRE": 1,
     },
     "water": {
-        "TYPE_WATER": 6,
-        "TYPE_ICE": 2,
-        "TYPE_FLYING": 1,
+        "TYPE_WATER": 6, "TYPE_ICE": 2, "TYPE_FLYING": 1,
     },
     "fishing": {
-        "TYPE_WATER": 8,
-        "TYPE_DRAGON": 1,
+        "TYPE_WATER": 8, "TYPE_DRAGON": 1,
     },
     "desert": {
-        "TYPE_GROUND": 6,
-        "TYPE_ROCK": 4,
-        "TYPE_FIRE": 3,
-        "TYPE_BUG": 1,
+        "TYPE_GROUND": 6, "TYPE_ROCK": 4, "TYPE_FIRE": 3, "TYPE_BUG": 1,
     },
     "snow": {
-        "TYPE_ICE": 7,
-        "TYPE_WATER": 2,
-        "TYPE_ROCK": 1,
+        "TYPE_ICE": 7, "TYPE_WATER": 2, "TYPE_ROCK": 1,
     },
     "urban": {
-        "TYPE_ELECTRIC": 4,
-        "TYPE_NORMAL": 4,
-        "TYPE_POISON": 2,
-        "TYPE_STEEL": 2,
+        "TYPE_ELECTRIC": 4, "TYPE_NORMAL": 4, "TYPE_POISON": 2, "TYPE_STEEL": 2,
     },
     "default": {},
 }
@@ -292,7 +259,7 @@ SLOT_ENV_MAP = {
 # ------------------------------------------------------------
 
 def log(message):
-    print("[V6.2]", message, flush=True)
+    print("[V6.6]", message, flush=True)
 
 
 def read_text(path):
@@ -471,6 +438,13 @@ def parse_bst(block):
     return total if found == len(fields) else None
 
 
+def parse_legend_flags(block):
+    return bool(re.search(
+        r"\.(?:isLegendary|isMythical|isUltraBeast|isParadox|isRestricted)\s*=\s*TRUE",
+        block
+    ))
+
+
 def parse_evolution_targets(block):
     targets = set()
     for content in extract_all_macro_contents(block, "EVOLUTION"):
@@ -500,6 +474,7 @@ def build_species_catalog():
     catalog = {}
     evolution_targets = set()
     skipped_by_header = 0
+    legend_flag_count = 0
 
     use_constant_filter = bool(constants)
     if use_constant_filter and ALLOW_CATALOG_FALLBACK:
@@ -516,16 +491,21 @@ def build_species_catalog():
             skipped_by_header += 1
             continue
 
+        is_legend_flag = parse_legend_flags(block)
+        if is_legend_flag:
+            legend_flag_count += 1
+
         catalog[name] = {
             "types": parse_types(block),
             "bst": parse_bst(block),
+            "is_legend_flag": is_legend_flag,
             "block": block,
         }
         evolution_targets.update(parse_evolution_targets(block))
 
     if skipped_by_header:
         log(f"Skipped by species.h filter: {skipped_by_header}")
-    log(f"Catalog entries: {len(catalog)}")
+    log(f"Catalog entries: {len(catalog)} (legend/special flags={legend_flag_count})")
     log(f"Evolution targets: {len(evolution_targets)}")
 
     if not catalog:
@@ -552,7 +532,7 @@ def base_species_name(name):
 
 
 def is_special_form(name):
-    return any(word in name for word in SPECIAL_WORDS)
+    return any(tok in name for tok in FORM_EXCLUDE_TOKENS)
 
 
 def is_sub_form(name):
@@ -563,43 +543,89 @@ def is_regional_form(name):
     return any(word in name for word in REGIONAL_WORDS)
 
 
-def is_excluded_species(name):
+def is_excluded_species(name, info=None, filter_stats=None):
     if name in EXCLUDED_SPECIES:
+        if filter_stats is not None:
+            filter_stats["explicit"] += 1
         return True
 
     base = base_species_name(name)
     if base in EXCLUDED_SPECIES:
+        if filter_stats is not None:
+            filter_stats["explicit_base"] += 1
+        return True
+
+    if EXCLUDE_SPECIAL_FORMS and (is_special_form(name) or is_special_form(base)):
+        if filter_stats is not None:
+            filter_stats["form_token"] += 1
         return True
 
     if EXCLUDE_LEGENDARY and (name in LEGENDARY or base in LEGENDARY):
+        if filter_stats is not None:
+            filter_stats["legendary"] += 1
         return True
     if EXCLUDE_MYTHICAL and (name in MYTHICAL or base in MYTHICAL):
+        if filter_stats is not None:
+            filter_stats["mythical"] += 1
         return True
     if EXCLUDE_ULTRA_BEAST and (name in ULTRA_BEASTS or base in ULTRA_BEASTS):
+        if filter_stats is not None:
+            filter_stats["ultra_beast"] += 1
         return True
     if EXCLUDE_PARADOX and (name in PARADOX or base in PARADOX):
-        return True
-    if EXCLUDE_SPECIAL_FORMS and (is_special_form(name) or is_special_form(base)):
+        if filter_stats is not None:
+            filter_stats["paradox"] += 1
         return True
     if EXCLUDE_SUB_FORMS and (is_sub_form(name) or is_sub_form(base)):
+        if filter_stats is not None:
+            filter_stats["sub_form"] += 1
         return True
     if EXCLUDE_REGIONAL_FORMS and (is_regional_form(name) or is_regional_form(base)):
+        if filter_stats is not None:
+            filter_stats["regional_form"] += 1
         return True
+
+    if info is not None:
+        if EXCLUDE_LEGENDARY and info.get("is_legend_flag"):
+            if filter_stats is not None:
+                filter_stats["flag_excluded"] += 1
+            return True
+        bst = info.get("bst")
+        if (
+            EXCLUDE_HIGH_BST_LEGEND_FALLBACK
+            and EXCLUDE_LEGENDARY
+            and bst is not None
+            and bst >= LEGEND_FALLBACK_MIN_BST
+        ):
+            if filter_stats is not None:
+                filter_stats["bst_fallback_excluded"] += 1
+            return True
+
     return False
 
 
 def build_candidates(catalog, evolution_targets):
     candidates = {}
+    filter_stats = Counter()
+    water_candidates = 0
+
     for name, info in catalog.items():
-        if is_excluded_species(name):
+        if is_excluded_species(name, info=info, filter_stats=filter_stats):
             continue
         if EXCLUDE_EVOLUTIONS and name in evolution_targets:
+            filter_stats["evolution"] += 1
             continue
         if not info["types"]:
+            filter_stats["no_types"] += 1
             continue
         candidates[name] = info
+        if "TYPE_WATER" in info["types"]:
+            water_candidates += 1
 
-    log(f"Available candidates: {len(candidates)}")
+    log(f"Available candidates: {len(candidates)} (water={water_candidates})")
+    if filter_stats:
+        summary = ", ".join(f"{k}={v}" for k, v in filter_stats.most_common())
+        log(f"Filter breakdown: {summary}")
     if not candidates:
         raise RuntimeError("过滤后没有可用精灵")
     return candidates
@@ -650,26 +676,65 @@ def species_weight(types, environment):
 
 
 class WeightedPool:
-    def __init__(self, candidates):
+    def __init__(self, candidates, rng=None):
         self.candidates = candidates
+        self.rng = rng if rng is not None else random.Random()
         self.names = list(candidates.keys())
         self.types_by_name = {
             name: tuple(sorted(info["types"]))
             for name, info in candidates.items()
         }
+        self.water_names = [
+            name for name in self.names
+            if "TYPE_WATER" in self.types_by_name[name]
+        ]
         self.bst_by_name = {
             name: info.get("bst")
             for name, info in candidates.items()
         }
-        self._cache = {}
+        self._weight_cache = {}
 
-    def _select_candidates(self, environment, max_level, map_used, global_used, level_strict, map_strict, global_strict):
+    def _requires_water(self, environment):
+        return (
+            (environment == "fishing" and FISHING_WATER_ONLY)
+            or (environment == "water" and WATER_MONS_WATER_ONLY)
+        )
+
+    def _get_weights(self, environment, pool_names, global_counts=None):
+        env_cache = self._weight_cache.setdefault(environment, {})
+        missing = [n for n in pool_names if n not in env_cache]
+        if missing:
+            for n in missing:
+                env_cache[n] = species_weight(self.types_by_name[n], environment)
+        if not global_counts or GLOBAL_FREQ_PENALTY <= 0:
+            return [env_cache[n] for n in pool_names]
+        return [
+            max(MIN_WEIGHT_FLOOR, env_cache[n] / (1.0 + GLOBAL_FREQ_PENALTY * global_counts.get(n, 0)))
+            for n in pool_names
+        ]
+
+    def _select_candidates(
+        self,
+        environment,
+        max_level,
+        map_used,
+        global_used,
+        env_strict,
+        level_strict,
+        map_strict,
+        global_strict,
+    ):
+        need_water = self._requires_water(environment)
         pool_names = []
         for name in self.names:
-            if environment == "fishing" and FISHING_WATER_ONLY:
-                if "TYPE_WATER" not in self.types_by_name[name]:
-                    continue
-            if level_strict and LOW_LEVEL_MAX_BST > 0 and max_level is not None and max_level <= LOW_LEVEL_THRESHOLD:
+            if env_strict and need_water and "TYPE_WATER" not in self.types_by_name[name]:
+                continue
+            if (
+                level_strict
+                and LOW_LEVEL_MAX_BST > 0
+                and max_level is not None
+                and max_level <= LOW_LEVEL_THRESHOLD
+            ):
                 bst = self.bst_by_name.get(name)
                 if bst is not None and bst > LOW_LEVEL_MAX_BST:
                     continue
@@ -680,25 +745,29 @@ class WeightedPool:
             pool_names.append(name)
         return pool_names
 
-    def sample(self, environment, max_level=None, map_used=None, global_used=None, stats=None):
+    def sample(self, environment, max_level=None, map_used=None, global_used=None, stats=None, context_hint=""):
         map_counts = map_used if map_used is not None else Counter()
         global_counts = global_used if global_used is not None else Counter()
+        need_water = self._requires_water(environment)
 
         fallback_tiers = [
-            (True, True, True, "strict"),
-            (True, True, False, "global_fallback"),
-            (False, True, False, "bst_fallback"),
-            (False, False, False, "pool_fallback"),
+            (True,  True,  True,  True,  "strict"),
+            (True,  True,  True,  False, "global_fallback"),
+            (True,  False, True,  False, "bst_fallback"),
+            (True,  False, False, False, "map_fallback"),
         ]
+        if not (STRICT_WATER_ENV_LOCK and need_water):
+            fallback_tiers.append((False, False, False, False, "pool_fallback"))
 
         pool_names = []
-        chosen_tier = "pool_fallback"
-        for level_strict, map_strict, global_strict, tier_name in fallback_tiers:
+        chosen_tier = fallback_tiers[-1][4]
+        for env_strict, level_strict, map_strict, global_strict, tier_name in fallback_tiers:
             pool_names = self._select_candidates(
                 environment,
                 max_level,
                 map_counts,
                 global_counts,
+                env_strict,
                 level_strict,
                 map_strict,
                 global_strict,
@@ -707,16 +776,48 @@ class WeightedPool:
                 chosen_tier = tier_name
                 break
 
+        if not pool_names:
+            if need_water:
+                if self.water_names:
+                    pool_names = self.water_names
+                    chosen_tier = "water_emergency_fallback"
+                    if stats is not None:
+                        stats["water_emergency_fallbacks"] += 1
+                elif ABORT_ON_WATER_LEAK:
+                    raise RuntimeError(f"水系候选池为空，已中止抽样: {context_hint}")
+                else:
+                    pool_names = self.names
+                    chosen_tier = "water_pool_empty_fallback"
+                    if stats is not None:
+                        stats["water_pool_empty"] += 1
+                        stats["water_empty_contexts"][context_hint or environment] += 1
+                    log(
+                        f"ALERT: 水系候选池为空，已退回全池 "
+                        f"(env={environment}, context={context_hint})"
+                    )
+            else:
+                pool_names = self.names
+                chosen_tier = "empty_fallback"
+
         if stats is not None:
             stats["fallback_tiers"][chosen_tier] += 1
 
-        cache_key = (environment, tuple(pool_names))
-        if cache_key not in self._cache:
-            self._cache[cache_key] = [
-                species_weight(self.types_by_name[n], environment)
-                for n in pool_names
-            ]
-        return random.choices(pool_names, weights=self._cache[cache_key], k=1)[0]
+        weights = self._get_weights(environment, pool_names, global_counts=global_counts)
+        if sum(weights) <= 0:
+            chosen = self.rng.choice(pool_names)
+        else:
+            chosen = self.rng.choices(pool_names, weights=weights, k=1)[0]
+
+        if need_water and "TYPE_WATER" not in self.types_by_name.get(chosen, ()):
+            if stats is not None:
+                stats["water_non_water_leaks"] += 1
+                stats["water_leak_species"][chosen] += 1
+            if self.water_names:
+                chosen = self.rng.choice(self.water_names)
+            elif ABORT_ON_WATER_LEAK:
+                raise RuntimeError(f"拒绝写入非水系物种 {chosen} 到 {context_hint}")
+
+        return chosen
 
 
 # ------------------------------------------------------------
@@ -729,6 +830,30 @@ FRLG_WORDS = (
     "LEAF_GREEN",
     "LEAFGREEN",
     "FRLG",
+    "SEVII",
+    "ONE_ISLAND",
+    "TWO_ISLAND",
+    "THREE_ISLAND",
+    "FOUR_ISLAND",
+    "FIVE_ISLAND",
+    "SIX_ISLAND",
+    "SEVEN_ISLAND",
+    "RESORT_GORGEOUS",
+    "WATER_LABYRINTH",
+    "TRAINER_TOWER",
+    "ALTERING_CAVE",
+    "PATTERN_BUSH",
+    "LOST_CAVE",
+    "ICEFALL_CAVE",
+    "DOTTED_HOLE",
+    "TANOBY_RUINS",
+    "MT_EMBER",
+    "BERRY_FOREST",
+    "ROCKET_WAREHOUSE",
+    "OUTCAST_ISLAND",
+    "GREEN_PATH",
+    "NAVEL_ROCK",
+    "BIRTH_ISLAND",
 )
 
 SLOT_KEYS = (
@@ -760,14 +885,18 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
 
     entry_text = " ".join(
         str(x) for x in (
-            path_hint,
             entry.get("map", ""),
             entry.get("base_label", ""),
+            path_hint,
         ) if x
     )
 
     if EXCLUDE_FRLG and is_frlg_map(entry_text):
         stats["frlg_skipped"] += 1
+        skipped_maps = stats.setdefault("frlg_skipped_maps", [])
+        map_name = entry.get("map") or path_hint
+        if map_name and map_name not in skipped_maps:
+            skipped_maps.append(map_name)
         return
 
     map_used = Counter()
@@ -792,6 +921,7 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
                 map_used=map_used,
                 global_used=global_used,
                 stats=stats,
+                context_hint=f"{entry.get('map', path_hint)}.{key}",
             )
             slot["species"] = new_species
             map_used[new_species] += 1
@@ -800,6 +930,11 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
             stats["changed"] += 1
             stats["env_counts"][environment] += 1
             stats["species"][new_species] += 1
+
+        if MAX_DUP_PER_MAP > 0:
+            dup_species = {k: v for k, v in map_used.items() if v > MAX_DUP_PER_MAP}
+            if dup_species:
+                stats["map_dup_violations"] += 1
 
 
 def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_group=None):
@@ -846,97 +981,337 @@ def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_grou
             )
 
 
+def audit_water_slots(data, catalog, exclude_frlg=EXCLUDE_FRLG):
+    violations = []
+
+    def _scan(obj, ctx="", path_hint=""):
+        if isinstance(obj, dict):
+            entry_text = " ".join(
+                str(x) for x in (
+                    obj.get("map", ""),
+                    obj.get("base_label", ""),
+                    path_hint,
+                ) if x
+            )
+            if exclude_frlg and is_frlg_map(entry_text):
+                return
+
+            current_ctx = obj.get("map") or ctx
+            for key in ("water_mons", "fishing_mons"):
+                mons = iter_mons_list(obj.get(key))
+                for slot in mons:
+                    if not isinstance(slot, dict):
+                        continue
+                    sp = slot.get("species")
+                    if not isinstance(sp, str):
+                        continue
+                    types = catalog.get(sp, {}).get("types", set())
+                    if "TYPE_WATER" not in types:
+                        violations.append((f"{current_ctx}.{key}", sp))
+
+            for k, v in obj.items():
+                if k not in ("water_mons", "fishing_mons"):
+                    _scan(v, current_ctx, f"{path_hint}.{k}".strip("."))
+
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _scan(item, f"{ctx}[{idx}]", f"{path_hint}[{idx}]")
+
+    _scan(data)
+    return violations
+
+
+def audit_high_bst(data, catalog, candidates, threshold=HIGH_BST_AUDIT_THRESHOLD, exclude_frlg=EXCLUDE_FRLG):
+    catalog_over = []
+    for name, info in catalog.items():
+        bst = info.get("bst")
+        if bst is not None and bst > threshold:
+            catalog_over.append((name, bst, name in candidates))
+    catalog_over.sort(key=lambda x: (-x[1], x[0]))
+
+    slot_hits = []
+    species_counts = Counter()
+
+    def _scan(obj, ctx="", path_hint=""):
+        if isinstance(obj, dict):
+            entry_text = " ".join(
+                str(x) for x in (
+                    obj.get("map", ""),
+                    obj.get("base_label", ""),
+                    path_hint,
+                ) if x
+            )
+            if exclude_frlg and is_frlg_map(entry_text):
+                return
+
+            current_ctx = obj.get("map") or ctx
+            for key in SLOT_KEYS:
+                mons = iter_mons_list(obj.get(key))
+                for slot in mons:
+                    if not isinstance(slot, dict):
+                        continue
+                    sp = slot.get("species")
+                    if not isinstance(sp, str):
+                        continue
+                    bst = catalog.get(sp, {}).get("bst")
+                    if bst is not None and bst > threshold:
+                        slot_hits.append((f"{current_ctx}.{key}", sp, bst))
+                        species_counts[sp] += 1
+
+            for k, v in obj.items():
+                if k not in SLOT_KEYS:
+                    _scan(v, current_ctx, f"{path_hint}.{k}".strip("."))
+
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _scan(item, f"{ctx}[{idx}]", f"{path_hint}[{idx}]")
+
+    _scan(data)
+    return catalog_over, slot_hits, species_counts
+
+
+def print_high_bst_report(catalog_over, slot_hits, species_counts, threshold, show_limit=40, export_path=None):
+    in_pool = [x for x in catalog_over if x[2]]
+    print(f"\n========== HIGH BST (>{threshold}) AUDIT ==========")
+    print(f"Catalog >{threshold}: {len(catalog_over)} | Still in candidates: {len(in_pool)} | Encounter slot hits: {len(slot_hits)}")
+
+    if in_pool:
+        preview = ", ".join(f"{name}({bst})" for name, bst, _ in in_pool[:show_limit])
+        print("In-pool >threshold: " + preview)
+        if len(in_pool) > show_limit:
+            print(f"... (+{len(in_pool) - show_limit} more)")
+
+    if species_counts:
+        top_hits = ", ".join(f"{sp}({cnt})" for sp, cnt in species_counts.most_common(25))
+        print("Slot hit species: " + top_hits)
+        for ctx, sp, bst in slot_hits[:20]:
+            print(f"  HIT: {ctx} -> {sp} (BST={bst})")
+        if len(slot_hits) > 20:
+            print(f"  ... (+{len(slot_hits) - 20} more hits)")
+    print("====================================================")
+
+    if export_path:
+        payload = {
+            "threshold": threshold,
+            "catalog_over_count": len(catalog_over),
+            "in_pool_count": len(in_pool),
+            "slot_hits_count": len(slot_hits),
+            "catalog_over": [
+                {"species": n, "bst": b, "in_candidates": ok}
+                for n, b, ok in catalog_over
+            ],
+            "species_hit_counts": dict(species_counts.most_common()),
+            "slot_hits": [
+                {"context": c, "species": s, "bst": b}
+                for c, s, b in slot_hits
+            ],
+        }
+        Path(export_path).write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        log(f"High BST report exported to {export_path}")
+
+
+def collect_assigned_species(data, exclude_frlg=EXCLUDE_FRLG):
+    assigned = set()
+
+    def _scan(obj, path_hint=""):
+        if isinstance(obj, dict):
+            entry_text = " ".join(
+                str(x) for x in (
+                    obj.get("map", ""),
+                    obj.get("base_label", ""),
+                    path_hint,
+                ) if x
+            )
+            if exclude_frlg and is_frlg_map(entry_text):
+                return
+
+            for key in SLOT_KEYS:
+                mons = iter_mons_list(obj.get(key))
+                for slot in mons:
+                    if isinstance(slot, dict) and isinstance(slot.get("species"), str):
+                        assigned.add(slot["species"])
+
+            for k, v in obj.items():
+                if k not in SLOT_KEYS:
+                    _scan(v, f"{path_hint}.{k}".strip("."))
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _scan(item, f"{path_hint}[{idx}]")
+
+    _scan(data)
+    return assigned
+
+
+def print_unassigned_report(catalog, candidates, stats, data, show_limit=80, export_path=None):
+    assigned_set = set(stats["species"].keys()) if stats.get("species") else collect_assigned_species(data)
+
+    unassigned_candidates = sorted(set(candidates.keys()) - assigned_set)
+    unassigned_water = [sp for sp in unassigned_candidates if "TYPE_WATER" in candidates[sp]["types"]]
+    unassigned_non_water = [sp for sp in unassigned_candidates if "TYPE_WATER" not in candidates[sp]["types"]]
+    filtered_out = sorted(set(catalog.keys()) - set(candidates.keys()))
+
+    print("\n========== UNASSIGNED SPECIES REPORT ==========")
+    print(
+        f"Candidates total: {len(candidates)} | Assigned: {len(assigned_set)} "
+        f"| Unassigned: {len(unassigned_candidates)}"
+    )
+    print(
+        f"Unassigned (water): {len(unassigned_water)} "
+        f"| Unassigned (non-water): {len(unassigned_non_water)}"
+    )
+
+    if unassigned_candidates:
+        preview = unassigned_candidates[:show_limit]
+        print("Unassigned candidates: " + ", ".join(preview))
+        if len(unassigned_candidates) > show_limit:
+            print(f"... (+{len(unassigned_candidates) - show_limit} more)")
+
+    print(f"Filtered out from catalog: {len(filtered_out)}")
+    print("================================================")
+
+    if export_path:
+        report_payload = {
+            "candidates_total": len(candidates),
+            "assigned_count": len(assigned_set),
+            "unassigned_count": len(unassigned_candidates),
+            "unassigned_water": unassigned_water,
+            "unassigned_non_water": unassigned_non_water,
+            "unassigned_candidates": unassigned_candidates,
+            "filtered_out_count": len(filtered_out),
+            "filtered_out": filtered_out,
+        }
+        Path(export_path).write_text(
+            json.dumps(report_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        log(f"Unassigned report exported to {export_path}")
+
+
+def atomic_write_json(target_path, payload):
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".wild_tmp_", dir=str(target_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(serialized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 # ------------------------------------------------------------
 # Backup, Seed & Main
 # ------------------------------------------------------------
 
-def resolve_seed(cli_seed):
-    if cli_seed is not None:
-        return cli_seed, "CLI --seed"
-    if RANDOM_SEED is not None:
-        return RANDOM_SEED, "RANDOM_SEED"
-    return None, "system entropy"
-
-
-def create_backup():
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup = WILD_FILE.with_name(f"wild_encounters.backup_{timestamp}.json")
-    shutil.copy2(WILD_FILE, backup)
-    log(f"Backup created: {backup.name}")
+def parse_args():
+    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V6.6")
+    parser.add_argument("--seed", type=int, default=RANDOM_SEED)
+    parser.add_argument("--dry-run", action="store_true", default=DEFAULT_DRY_RUN)
+    parser.add_argument("--report-limit", type=int, default=80)
+    parser.add_argument("--export-unassigned", type=str, default=None)
+    parser.add_argument("--bst-threshold", type=int, default=HIGH_BST_AUDIT_THRESHOLD)
+    parser.add_argument("--abort-on-high-bst", action="store_true", default=ABORT_ON_HIGH_BST_LEAK)
+    parser.add_argument("--export-high-bst", type=str, default=None)
+    return parser.parse_args()
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Pokeemerald Expansion Wild Randomizer V6.2"
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="模拟随机化，不写入文件"
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="固定随机种子，方便重复生成（优先于 RANDOM_SEED）"
-    )
-    args = parser.parse_args()
-
-    effective_seed, seed_source = resolve_seed(args.seed)
-    if effective_seed is not None:
-        random.seed(effective_seed)
-    log(f"Seed: {effective_seed} (source: {seed_source})")
-
-    log("Starting V6.2 randomizer...")
+    args = parse_args()
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1, 10**9)
+    rng = random.Random(seed)
+    log(f"Using seed={seed}, dry_run={args.dry_run}, exclude_frlg={EXCLUDE_FRLG}")
 
     catalog, evolution_targets = build_species_catalog()
     candidates = build_candidates(catalog, evolution_targets)
-    pool = WeightedPool(candidates)
+    pool = WeightedPool(candidates, rng=rng)
 
-    original_data = json.loads(read_text(WILD_FILE))
-    randomized_data = json.loads(json.dumps(original_data))
-
-    global_used = Counter()
+    data = json.loads(read_text(WILD_FILE))
     stats = {
         "changed": 0,
         "frlg_skipped": 0,
+        "frlg_skipped_maps": [],
+        "map_dup_violations": 0,
+        "water_emergency_fallbacks": 0,
+        "water_pool_empty": 0,
+        "water_non_water_leaks": 0,
+        "water_empty_contexts": Counter(),
+        "water_leak_species": Counter(),
+        "fallback_tiers": Counter(),
         "env_counts": Counter(),
         "species": Counter(),
-        "fallback_tiers": Counter(),
     }
+    global_used = Counter()
+    walk_and_randomize(data, pool, global_used, stats)
 
-    walk_and_randomize(randomized_data, pool, global_used, stats)
-
-    log(f"Changed slots: {stats['changed']}")
     log(f"FRLG skipped entries: {stats['frlg_skipped']}")
+    if stats["frlg_skipped_maps"]:
+        log("Skipped FRLG maps: " + ", ".join(stats["frlg_skipped_maps"][:20]))
 
-    print("\n========== ENVIRONMENT COUNTS ==========")
-    for env, count in stats["env_counts"].most_common():
-        print(f"{env}: {count}")
+    water_violations = audit_water_slots(data, catalog, exclude_frlg=EXCLUDE_FRLG)
+    if water_violations:
+        for ctx, sp in water_violations[:30]:
+            log(f"WATER LEAK: {ctx}: {sp}")
+        if ABORT_ON_WATER_LEAK:
+            raise RuntimeError(
+                f"检测到 {len(water_violations)} 处水系/钓鱼槽位非水系残留，已中止写入"
+            )
 
-    print("\n========== FALLBACK TIERS ==========")
-    for tier, count in stats["fallback_tiers"].most_common():
-        print(f"{tier}: {count}")
-
-    print("\n========== TOP 30 SPECIES ==========")
-    for name, count in stats["species"].most_common(30):
-        print(f"{name}: {count}")
-    print("========================================")
-
-    if args.dry_run or DEFAULT_DRY_RUN:
-        log("DRY RUN: No files were changed.")
-        return
-
-    if stats["changed"] == 0:
-        raise RuntimeError("没有修改任何遭遇槽位，停止写入以保护原文件")
-
-    create_backup()
-
-    WILD_FILE.write_text(
-        json.dumps(randomized_data, ensure_ascii=False, indent=4) + "\n",
-        encoding="utf-8"
+    catalog_over, bst_hits, bst_counts = audit_high_bst(
+        data,
+        catalog,
+        candidates,
+        threshold=args.bst_threshold,
+        exclude_frlg=EXCLUDE_FRLG,
     )
-    log("Randomization completed successfully.")
+    print_high_bst_report(
+        catalog_over,
+        bst_hits,
+        bst_counts,
+        threshold=args.bst_threshold,
+        show_limit=min(args.report_limit, 40),
+        export_path=args.export_high_bst,
+    )
+    if bst_hits and args.abort_on_high_bst:
+        raise RuntimeError(
+            f"检测到 {len(bst_hits)} 处 BST > {args.bst_threshold} 槽位，已中止写入"
+        )
+
+    top30 = stats["species"].most_common(30)
+    if top30:
+        print("\n========== TOP 30 SPECIES ==========")
+        for sp, cnt in top30:
+            print(f"{sp}: {cnt}")
+        print("========================================")
+
+    print_unassigned_report(
+        catalog,
+        candidates,
+        stats,
+        data,
+        show_limit=args.report_limit,
+        export_path=args.export_unassigned,
+    )
+
+    if stats["env_counts"]:
+        log("Env counts: " + ", ".join(f"{k}={v}" for k, v in stats["env_counts"].most_common()))
+    if stats["fallback_tiers"]:
+        log("Fallback tiers: " + ", ".join(f"{k}={v}" for k, v in stats["fallback_tiers"].most_common()))
+
+    if not args.dry_run:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = WILD_FILE.with_suffix(f".bak.{seed}.{stamp}")
+        shutil.copy2(WILD_FILE, backup_path)
+        atomic_write_json(WILD_FILE, data)
+        log(f"Backup saved to {backup_path.name}, changed={stats['changed']}")
+    else:
+        log(f"Dry-run finished, changed={stats['changed']}")
 
 
 if __name__ == "__main__":
