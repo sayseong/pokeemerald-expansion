@@ -10,7 +10,7 @@ from datetime import datetime
 from collections import Counter
 
 # ============================================================
-# Pokeemerald Expansion Wild Randomizer V7.0 (Natural Regional Edition)
+# Pokeemerald Expansion Wild Randomizer V7.1 (Global Unique Edition)
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
@@ -121,7 +121,7 @@ LEGENDARY = {
     "SPECIES_VICTINI",
     "SPECIES_COBALION", "SPECIES_TERRAKION", "SPECIES_VIRIZION",
     "SPECIES_TORNADUS", "SPECIES_THUNDURUS", "SPECIES_LANDORUS",
-    "SPECIES_RESHIRAM", "SPECIES_ZEKROM", "SPECIES_KYUREM",
+    "SPECIES_RESHIRAM", "SPECIES_ZEKROM", "SPECIES_KYUREM", "SPECIES_NECROZMA",
     "SPECIES_KELDEO", "SPECIES_MELOETTA", "SPECIES_GENESECT",
     "SPECIES_XERNEAS", "SPECIES_YVELTAL", "SPECIES_ZYGARDE",
     "SPECIES_DIANCIE", "SPECIES_HOOPA", "SPECIES_VOLCANION",
@@ -140,7 +140,8 @@ LEGENDARY = {
     "SPECIES_KUBFU", "SPECIES_URSHIFU",
     "SPECIES_REGIELEKI", "SPECIES_REGIDRAGO",
     "SPECIES_GLASTRIER", "SPECIES_SPECTRIER",
-    "SPECIES_CALYREX", "SPECIES_ENAMORUS",
+    "SPECIES_CALYREX", "SPECIES_CALYREX_ICE", "SPECIES_CALYREX_SHADOW",
+    "SPECIES_KYUREM_BLACK", "SPECIES_KYUREM_WHITE", "SPECIES_ENAMORUS",
     "SPECIES_KORAIDON", "SPECIES_MIRAIDON",
     "SPECIES_WO_CHIEN", "SPECIES_CHIEN_PAO",
     "SPECIES_TING_LU", "SPECIES_CHI_YU",
@@ -183,6 +184,7 @@ FORM_EXCLUDE_TOKENS = (
     "_ORIGIN", "_THERIAN", "_INCARNATE", "_SKY", "_ZEN",
     "_LOW_KEY", "_AMPED", "_COMPLETE", "_UNBOUND", "_ALTERED",
     "_RESOLUTE", "_ORDINARY", "_PARTNER", "_COSPLAY", "_CAP",
+    "_BLACK", "_WHITE", "_ICE", "_SHADOW",
     "_STAR", "_BELLE", "_LIBRE", "_PHD", "_POP_STAR", "_PIROUETTE",
     "_ARIA", "_ZEN_MODE", "_TERASTAL", "_STELLAR", "_CROWNED",
     "_CROWNED_SWORD", "_CROWNED_SHIELD", "_ULTRA", "_DUSK_MANE",
@@ -268,7 +270,7 @@ SLOT_ENV_MAP = {
 # ------------------------------------------------------------
 
 def log(message):
-    print("[V7.0.1]", message, flush=True)
+    print("[V7.1]", message, flush=True)
 
 
 def read_text(path):
@@ -468,8 +470,10 @@ def parse_evolution_targets(block):
     targets = set()
     for content in extract_all_macro_contents(block, "EVOLUTION"):
         for sp in re.findall(r"\bSPECIES_[A-Z0-9_]+\b", content):
-            # 方案 2：不把 Mega / Gmax / 地区形态 / 分支形态算作普通进化链目标
-            if is_form_like_species(sp):
+            # Keep regional evolution targets (e.g. HISUIAN GOODRA) in the
+            # first-stage exclusion set. Exclude only battle/temporary/sub-form
+            # variants that are not separate evolutionary stages.
+            if is_special_form(sp) or is_sub_form(sp):
                 continue
             targets.add(sp)
     return targets
@@ -714,7 +718,17 @@ def detect_region(text):
     for region, keywords in REGION_KEYWORDS.items():
         if any(word in value for word in keywords):
             matches.append(region)
-    return matches[0] if len(matches) == 1 else "unknown"
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return "unknown"
+
+    # This script targets the native Pokeemerald Expansion encounter dataset.
+    # After FRLG/Sevii maps are excluded, MAP_* entries without another region
+    # marker belong to the Hoenn map set; do not leave them as unknown.
+    if "map_" in value and not is_frlg_map(value):
+        return "hoenn"
+    return "unknown"
 
 
 def resolve_slot_environment(entry_text, slot_key):
@@ -821,11 +835,16 @@ class WeightedPool:
         global_counts = global_used if global_used is not None else Counter()
         need_water = self._requires_water(environment)
 
+        # Global uniqueness has priority over map-duplicate and low-level BST
+        # preferences. First exhaust every eligible unused candidate, relaxing
+        # map/level preferences as needed; only then permit global repeats.
         fallback_tiers = [
             (True,  True,  True,  True,  "strict"),
-            (True,  True,  True,  False, "global_fallback"),
-            (True,  False, True,  False, "bst_fallback"),
-            (True,  False, False, False, "map_fallback"),
+            (True,  True,  False, True,  "unique_relax_map"),
+            (True,  False, False, True,  "unique_relax_level_map"),
+            (True,  True,  True,  False, "global_repeat"),
+            (True,  True,  False, False, "global_repeat_relax_map"),
+            (True,  False, False, False, "global_repeat_relax_level_map"),
         ]
         if not (STRICT_WATER_ENV_LOCK and need_water):
             fallback_tiers.append((False, False, False, False, "pool_fallback"))
@@ -1008,12 +1027,6 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
             stats["env_counts"][environment] += 1
             stats["species"][new_species] += 1
 
-        if MAX_DUP_PER_MAP > 0:
-            dup_species = {k: v for k, v in map_used.items() if v > MAX_DUP_PER_MAP}
-            if dup_species:
-                stats["map_dup_violations"] += len(dup_species)
-                for species, count in dup_species.items():
-                    stats["map_dup_details"].append({"map": map_identity, "species": species, "count": count})
 
 
 def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_group=None, map_usage_cache=None):
@@ -1196,29 +1209,33 @@ def print_high_bst_report(catalog_over, slot_hits, species_counts, threshold, sh
 
 
 def collect_assigned_species_with_counts(data, exclude_frlg=EXCLUDE_FRLG):
+    """Count species only in the same for_maps entries that randomizer processes."""
     counts = Counter()
 
     def _scan(obj, path_hint=""):
         if isinstance(obj, dict):
-            entry_text = " ".join(
-                str(x) for x in (
-                    obj.get("map", ""),
-                    obj.get("base_label", ""),
-                    path_hint,
-                ) if x
-            )
-            if exclude_frlg and is_frlg_map(entry_text):
+            if obj.get("for_maps") is True and isinstance(obj.get("encounters"), list):
+                group_label = str(obj.get("label", ""))
+                group_hint = f"{path_hint}/{group_label}".strip("/") if group_label else path_hint
+                for idx, entry in enumerate(obj["encounters"]):
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_map = entry.get("map", idx)
+                    entry_text = " ".join(str(x) for x in (
+                        entry.get("map", ""), entry.get("base_label", ""),
+                        f"{group_hint}/{entry_map}".strip("/"),
+                    ) if x)
+                    if exclude_frlg and is_frlg_map(entry_text):
+                        continue
+                    for key in SLOT_KEYS:
+                        for slot in iter_mons_list(entry.get(key)):
+                            if isinstance(slot, dict) and isinstance(slot.get("species"), str):
+                                counts[slot["species"]] += 1
                 return
-
-            for key in SLOT_KEYS:
-                mons = iter_mons_list(obj.get(key))
-                for slot in mons:
-                    if isinstance(slot, dict) and isinstance(slot.get("species"), str):
-                        counts[slot["species"]] += 1
-
-            for k, v in obj.items():
-                if k not in SLOT_KEYS:
-                    _scan(v, f"{path_hint}.{k}".strip("."))
+            current_name = obj.get("map") or obj.get("label") or obj.get("name") or ""
+            next_hint = f"{path_hint}/{current_name}".strip("/") if current_name else path_hint
+            for key, value in obj.items():
+                _scan(value, f"{next_hint}.{key}".strip("."))
         elif isinstance(obj, list):
             for idx, item in enumerate(obj):
                 _scan(item, f"{path_hint}[{idx}]")
@@ -1356,7 +1373,7 @@ def atomic_write_json(target_path, payload):
 # ------------------------------------------------------------
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V7.0 Natural Regional Edition")
+    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V7.1 Global Unique Edition")
     parser.add_argument("--seed", type=int, default=RANDOM_SEED)
     parser.add_argument("--dry-run", action="store_true", default=DEFAULT_DRY_RUN)
     parser.add_argument("--write", action="store_true", help="确认审计后写入 wild_encounters.json")
@@ -1400,6 +1417,17 @@ def main():
     map_usage_cache = {}
     walk_and_randomize(data, pool, global_used, stats, map_usage_cache=map_usage_cache)
 
+    # Count map-level duplicate violations once per map/species pair, rather
+    # than repeatedly after every encounter slot in an entry.
+    if MAX_DUP_PER_MAP > 0:
+        for map_identity, counts in map_usage_cache.items():
+            for species, count in counts.items():
+                if count > MAX_DUP_PER_MAP:
+                    stats["map_dup_violations"] += 1
+                    stats["map_dup_details"].append({
+                        "map": map_identity, "species": species, "count": count
+                    })
+
     log(f"FRLG skipped entries: {stats['frlg_skipped']}")
     if stats["frlg_skipped_maps"]:
         log("Skipped FRLG maps: " + ", ".join(stats["frlg_skipped_maps"][:20]))
@@ -1437,7 +1465,14 @@ def main():
             f"检测到 {len(bst_hits)} 处 BST > {args.bst_threshold} 槽位，已中止写入"
         )
 
-    log(f"Unique species assigned: {len(stats['species'])}/{len(candidates)}; globally repeated species: {sum(1 for n in stats['species'].values() if n > 1)}")
+    unique_species_assigned = len(stats["species"])
+    repeated_species_count = sum(1 for n in stats["species"].values() if n > 1)
+    repeated_slot_excess = sum(max(0, n - 1) for n in stats["species"].values())
+    log(
+        f"Global unique coverage: {unique_species_assigned}/{len(candidates)}; "
+        f"species appearing more than once={repeated_species_count}; "
+        f"repeat placements beyond first={repeated_slot_excess}"
+    )
     top30 = stats["species"].most_common(30)
     if top30:
         print("\n========== TOP 30 SPECIES ==========")
