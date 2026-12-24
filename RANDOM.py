@@ -10,7 +10,7 @@ from datetime import datetime
 from collections import Counter
 
 # ============================================================
-# Pokeemerald Expansion Wild Randomizer V6.7 (Base-Only Fixed)
+# Pokeemerald Expansion Wild Randomizer V7.0 (Natural Regional Edition)
 # ============================================================
 
 ROOT = Path(__file__).resolve().parent
@@ -33,10 +33,11 @@ EXCLUDE_PARADOX = True
 EXCLUDE_SPECIAL_FORMS = True
 EXCLUDE_SUB_FORMS = True
 EXCLUDE_REGIONAL_FORMS = False
-EXCLUDE_EVOLUTIONS = True
+EXCLUDE_EVOLUTIONS = True  # first-stage-only mode
 
 # 高 BST 神兽/形态兜底过滤
-EXCLUDE_HIGH_BST_LEGEND_FALLBACK = True
+# BST is audit-only. Do not classify ordinary high-BST species as legendary.
+EXCLUDE_HIGH_BST_LEGEND_FALLBACK = False
 LEGEND_FALLBACK_MIN_BST = 580
 
 # 高 BST 检测与写盘拦截阈值（严格大于该值算超标）
@@ -72,7 +73,7 @@ ALLOW_CATALOG_FALLBACK = True
 EXCLUDE_FRLG = True
 
 # Set to True to avoid changing existing data until reviewed.
-DEFAULT_DRY_RUN = False
+DEFAULT_DRY_RUN = True  # safe by default; pass --write to modify wild_encounters.json
 
 # ------------------------------------------------------------
 # Explicit exclusion lists
@@ -246,6 +247,13 @@ ENVIRONMENT_WEIGHTS = {
     "urban": {
         "TYPE_ELECTRIC": 4, "TYPE_NORMAL": 4, "TYPE_POISON": 2, "TYPE_STEEL": 2,
     },
+    "volcano": {"TYPE_FIRE": 7, "TYPE_ROCK": 4, "TYPE_GROUND": 2, "TYPE_POISON": 1},
+    "swamp": {"TYPE_POISON": 5, "TYPE_WATER": 4, "TYPE_BUG": 3, "TYPE_GRASS": 2, "TYPE_GROUND": 2},
+    "beach": {"TYPE_WATER": 5, "TYPE_GROUND": 2, "TYPE_FLYING": 2, "TYPE_NORMAL": 1},
+    "power_plant": {"TYPE_ELECTRIC": 8, "TYPE_STEEL": 2, "TYPE_POISON": 1},
+    "ruins": {"TYPE_GHOST": 4, "TYPE_PSYCHIC": 3, "TYPE_ROCK": 2, "TYPE_DARK": 2},
+    "sky": {"TYPE_FLYING": 7, "TYPE_DRAGON": 2, "TYPE_PSYCHIC": 1},
+    "underwater": {"TYPE_WATER": 8, "TYPE_ROCK": 1, "TYPE_DRAGON": 1},
     "default": {},
 }
 
@@ -260,7 +268,7 @@ SLOT_ENV_MAP = {
 # ------------------------------------------------------------
 
 def log(message):
-    print("[V6.7]", message, flush=True)
+    print("[V7.0.1]", message, flush=True)
 
 
 def read_text(path):
@@ -427,6 +435,12 @@ def parse_types(block):
     return set(re.findall(r"\bTYPE_[A-Z0-9_]+\b", content))
 
 
+def parse_catch_rate(block):
+    # Expansion data normally stores .catchRate as an integer; absent values stay unknown.
+    m = re.search(r"\.catchRate\s*=\s*(\d+)", block)
+    return int(m.group(1)) if m else None
+
+
 def parse_bst(block):
     fields = ("baseHP", "baseAttack", "baseDefense", "baseSpAttack", "baseSpDefense", "baseSpeed")
     total = 0
@@ -507,6 +521,7 @@ def build_species_catalog():
         catalog[name] = {
             "types": parse_types(block),
             "bst": parse_bst(block),
+            "catch_rate": parse_catch_rate(block),
             "is_legend_flag": is_legend_flag,
             "block": block,
         }
@@ -520,7 +535,7 @@ def build_species_catalog():
     if not catalog:
         raise RuntimeError("没有解析到可用 Species 目录")
 
-    return catalog, evolution_targets
+    return catalog, evolution_targets, constants
 
 
 # ------------------------------------------------------------
@@ -600,15 +615,6 @@ def is_excluded_species(name, info=None, filter_stats=None):
                 filter_stats["flag_excluded"] += 1
             return True
         bst = info.get("bst")
-        if (
-            EXCLUDE_HIGH_BST_LEGEND_FALLBACK
-            and EXCLUDE_LEGENDARY
-            and bst is not None
-            and bst >= LEGEND_FALLBACK_MIN_BST
-        ):
-            if filter_stats is not None:
-                filter_stats["bst_fallback_excluded"] += 1
-            return True
 
     return False
 
@@ -642,9 +648,22 @@ def build_candidates(catalog, evolution_targets):
 
 def detect_environment(text):
     value = text.lower()
-
     if any(x in value for x in ("fishing", "old_rod", "good_rod", "super_rod")):
         return "fishing"
+    if any(x in value for x in ("underwater", "under_water", "seafloor")):
+        return "underwater"
+    if any(x in value for x in ("power_plant", "powerplant", "generator", "electrode_room")):
+        return "power_plant"
+    if any(x in value for x in ("volcano", "mt_chimney", "fiery_path", "magma")):
+        return "volcano"
+    if any(x in value for x in ("swamp", "marsh", "wetland", "mangrove")):
+        return "swamp"
+    if any(x in value for x in ("beach", "shore", "coast", "seashore")):
+        return "beach"
+    if any(x in value for x in ("ruin", "temple", "tomb", "ancient")):
+        return "ruins"
+    if any(x in value for x in ("sky", "cloud", "stratosphere", "soaring")):
+        return "sky"
     if any(x in value for x in ("underwater", "water", "surf", "sea", "ocean", "lake", "pond", "river")):
         return "water"
     if any(x in value for x in ("snow", "ice", "frost", "glacier", "tundra")):
@@ -657,12 +676,45 @@ def detect_environment(text):
         return "cave"
     if any(x in value for x in ("mountain", "peak", "mt_", "ridge", "cliff", "rock")):
         return "mountain"
-    if any(x in value for x in ("city", "town", "building", "urban", "alley", "power_plant")):
+    if any(x in value for x in ("city", "town", "building", "urban", "alley")):
         return "urban"
     if any(x in value for x in ("grass", "route", "field", "meadow", "plain")):
         return "grass"
-
     return "default"
+
+
+REGION_KEYWORDS = {
+    "kanto": ("kanto", "pallet", "viridian", "pewter", "cerulean", "vermilion", "celadon", "saffron", "fuchsia", "cinnabar"),
+    "johto": ("johto", "new_bark", "cherrygrove", "violet", "azalea", "goldenrod", "ecruteak", "olivine", "mahogany", "blackthorn"),
+    "hoenn": ("hoenn", "littleroot", "oldale", "petalburg", "rustboro", "dewford", "mauville", "lavaridge", "fortree", "lilycove", "mossdeep", "sootopolis"),
+    "sinnoh": ("sinnoh", "twinleaf", "sandgem", "jubilife", "oreburgh", "floaroma", "eterna", "hearthome", "solaceon", "veilstone", "pastoria", "canalave", "snowpoint"),
+    "unova": ("unova", "nuvema", "accumula", "striaton", "nacrene", "castelia", "nimbasa", "driftveil", "mistralton", "icirrus", "opelucid"),
+    "kalos": ("kalos", "vaniville", "aquacorde", "santalune", "lumiose", "camphrier", "cyllage", "shalour", "coumarine", "laverre", "anistar", "snowbelle"),
+    "alola": ("alola", "melemele", "akala", "ulaula", "poni", "hauoli", "iki_town"),
+    "galar": ("galar", "wedgehurst", "motostoke", "turffield", "hulbury", "hammerlocke", "circhester", "spikemuth", "wyndon"),
+    "paldea": ("paldea", "cabo_poco", "los_platos", "mesagoza", "cortondo", "artazon", "levincia", "cascarrafa", "medali", "montenevera", "alfornada"),
+}
+
+REGIONAL_TYPE_WEIGHTS = {
+    "kanto": {"TYPE_NORMAL": 1.04, "TYPE_POISON": 1.05},
+    "johto": {"TYPE_BUG": 1.08, "TYPE_GRASS": 1.04},
+    "hoenn": {"TYPE_WATER": 1.08, "TYPE_FIRE": 1.04},
+    "sinnoh": {"TYPE_ICE": 1.08, "TYPE_STEEL": 1.05},
+    "unova": {"TYPE_DARK": 1.06, "TYPE_ELECTRIC": 1.04},
+    "kalos": {"TYPE_FAIRY": 1.08, "TYPE_FLYING": 1.04},
+    "alola": {"TYPE_WATER": 1.06, "TYPE_FIRE": 1.05, "TYPE_GRASS": 1.04},
+    "galar": {"TYPE_STEEL": 1.07, "TYPE_FIGHTING": 1.04},
+    "paldea": {"TYPE_GROUND": 1.06, "TYPE_DRAGON": 1.04},
+}
+
+
+def detect_region(text):
+    value = text.lower()
+    matches = []
+    for region, keywords in REGION_KEYWORDS.items():
+        if any(word in value for word in keywords):
+            matches.append(region)
+    return matches[0] if len(matches) == 1 else "unknown"
 
 
 def resolve_slot_environment(entry_text, slot_key):
@@ -674,14 +726,25 @@ def resolve_slot_environment(entry_text, slot_key):
     return env
 
 
-def species_weight(types, environment):
+def species_weight(types, environment, catch_rate=None, region="unknown"):
     weights = ENVIRONMENT_WEIGHTS.get(environment, ENVIRONMENT_WEIGHTS["default"])
-    if not weights:
-        return 1.0
-    score = 0.0
+    if weights:
+        score = sum(weights.get(mon_type, 1.0) for mon_type in types)
+    else:
+        score = 1.0
+    # Natural rarity: lower catch rate => less frequent appearance.
+    if catch_rate is not None:
+        if catch_rate <= 45:
+            score *= 0.38
+        elif catch_rate <= 90:
+            score *= 0.58
+        elif catch_rate <= 120:
+            score *= 0.78
+        elif catch_rate >= 200:
+            score *= 1.18
     for mon_type in types:
-        score += weights.get(mon_type, 1.0)
-    return max(score, 0.5)
+        score *= REGIONAL_TYPE_WEIGHTS.get(region, {}).get(mon_type, 1.0)
+    return max(score, 0.05)
 
 
 class WeightedPool:
@@ -697,24 +760,23 @@ class WeightedPool:
             name for name in self.names
             if "TYPE_WATER" in self.types_by_name[name]
         ]
-        self.bst_by_name = {
-            name: info.get("bst")
-            for name, info in candidates.items()
-        }
+        self.bst_by_name = {name: info.get("bst") for name, info in candidates.items()}
+        self.catch_rate_by_name = {name: info.get("catch_rate") for name, info in candidates.items()}
         self._weight_cache = {}
 
     def _requires_water(self, environment):
         return (
             (environment == "fishing" and FISHING_WATER_ONLY)
-            or (environment == "water" and WATER_MONS_WATER_ONLY)
+            or (environment in ("water", "underwater") and WATER_MONS_WATER_ONLY)
         )
 
-    def _get_weights(self, environment, pool_names, global_counts=None):
-        env_cache = self._weight_cache.setdefault(environment, {})
+    def _get_weights(self, environment, pool_names, global_counts=None, region="unknown"):
+        cache_key = f"{region}:{environment}"
+        env_cache = self._weight_cache.setdefault(cache_key, {})
         missing = [n for n in pool_names if n not in env_cache]
         if missing:
             for n in missing:
-                env_cache[n] = species_weight(self.types_by_name[n], environment)
+                env_cache[n] = species_weight(self.types_by_name[n], environment, self.catch_rate_by_name.get(n), region)
         if not global_counts or GLOBAL_FREQ_PENALTY <= 0:
             return [env_cache[n] for n in pool_names]
         return [
@@ -754,7 +816,7 @@ class WeightedPool:
             pool_names.append(name)
         return pool_names
 
-    def sample(self, environment, max_level=None, map_used=None, global_used=None, stats=None, context_hint=""):
+    def sample(self, environment, max_level=None, map_used=None, global_used=None, stats=None, context_hint="", region="unknown"):
         map_counts = map_used if map_used is not None else Counter()
         global_counts = global_used if global_used is not None else Counter()
         need_water = self._requires_water(environment)
@@ -811,7 +873,7 @@ class WeightedPool:
         if stats is not None:
             stats["fallback_tiers"][chosen_tier] += 1
 
-        weights = self._get_weights(environment, pool_names, global_counts=global_counts)
+        weights = self._get_weights(environment, pool_names, global_counts=global_counts, region=region)
         if sum(weights) <= 0:
             chosen = self.rng.choice(pool_names)
         else:
@@ -888,7 +950,7 @@ def iter_mons_list(slot_value):
     return []
 
 
-def randomize_encounter_entry(entry, group_context, pool, global_used, stats, path_hint=""):
+def randomize_encounter_entry(entry, group_context, pool, global_used, stats, path_hint="", map_usage_cache=None):
     if not isinstance(entry, dict):
         return
 
@@ -908,7 +970,12 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
             skipped_maps.append(map_name)
         return
 
-    map_used = Counter()
+    map_name = str(entry.get("map") or path_hint)
+    group_name = str(group_context.get("label", "")) if isinstance(group_context, dict) else ""
+    map_identity = f"{group_name}::{map_name}" if group_name else map_name
+    map_used = (map_usage_cache.setdefault(map_identity, Counter()) if map_usage_cache is not None else Counter())
+    region = detect_region(entry_text)
+    stats["region_counts"][region] += 1
 
     for key in SLOT_KEYS:
         mons = iter_mons_list(entry.get(key))
@@ -931,6 +998,7 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
                 global_used=global_used,
                 stats=stats,
                 context_hint=f"{entry.get('map', path_hint)}.{key}",
+                region=region,
             )
             slot["species"] = new_species
             map_used[new_species] += 1
@@ -943,10 +1011,12 @@ def randomize_encounter_entry(entry, group_context, pool, global_used, stats, pa
         if MAX_DUP_PER_MAP > 0:
             dup_species = {k: v for k, v in map_used.items() if v > MAX_DUP_PER_MAP}
             if dup_species:
-                stats["map_dup_violations"] += 1
+                stats["map_dup_violations"] += len(dup_species)
+                for species, count in dup_species.items():
+                    stats["map_dup_details"].append({"map": map_identity, "species": species, "count": count})
 
 
-def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_group=None):
+def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_group=None, map_usage_cache=None):
     if isinstance(data, dict):
         group_ctx = active_group
         if data.get("for_maps") is True and isinstance(data.get("encounters"), list):
@@ -963,6 +1033,7 @@ def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_grou
                     global_used,
                     stats,
                     path_hint=f"{next_hint}/{entry_map}".strip("/"),
+                    map_usage_cache=map_usage_cache,
                 )
             return
 
@@ -976,6 +1047,7 @@ def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_grou
                 stats,
                 path_hint=f"{next_hint}.{key}".strip("."),
                 active_group=group_ctx,
+                map_usage_cache=map_usage_cache,
             )
 
     elif isinstance(data, list):
@@ -987,6 +1059,7 @@ def walk_and_randomize(data, pool, global_used, stats, path_hint="", active_grou
                 stats,
                 path_hint=f"{path_hint}[{idx}]",
                 active_group=active_group,
+                map_usage_cache=map_usage_cache,
             )
 
 
@@ -1207,6 +1280,61 @@ def print_unassigned_report(catalog, candidates, stats, data, show_limit=80, exp
         log(f"Unassigned report exported to {export_path}")
 
 
+def audit_time_weather_support(data):
+    """Detect existing time/weather fields without injecting unknown game-schema keys."""
+    found = Counter()
+    time_keys = {"time", "time_of_day", "timeofday", "day_night", "daytime", "nighttime"}
+    weather_keys = {"weather", "weather_type", "weather_mons", "rain_mons", "snow_mons", "sandstorm_mons"}
+    def walk(obj):
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                lower = str(key).lower()
+                if lower in time_keys:
+                    found["time_fields"] += 1
+                if lower in weather_keys:
+                    found["weather_fields"] += 1
+                walk(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                walk(value)
+    walk(data)
+    return found
+
+
+def validate_encounter_document(data, catalog, valid_species=None):
+    # Encounter files may contain valid species constants whose species_info block is
+    # absent from this parser/catalog (for example special legacy entries such as Unown).
+    # Validate against species.h constants, not the filtered randomization catalog.
+    if valid_species is None:
+        valid_species = set(catalog.keys())
+    if not isinstance(data, (dict, list)):
+        raise RuntimeError("wild_encounters.json 顶层必须是 object 或 array")
+    invalid = []
+    slot_count = 0
+    def walk(obj, ctx="root"):
+        nonlocal slot_count
+        if isinstance(obj, dict):
+            for key in SLOT_KEYS:
+                for slot in iter_mons_list(obj.get(key)):
+                    if isinstance(slot, dict) and "species" in slot:
+                        slot_count += 1
+                        sp = slot.get("species")
+                        if not isinstance(sp, str) or sp not in valid_species:
+                            invalid.append((ctx, key, str(sp)))
+            for key, value in obj.items():
+                if key not in SLOT_KEYS:
+                    walk(value, f"{ctx}.{key}")
+        elif isinstance(obj, list):
+            for i, value in enumerate(obj):
+                walk(value, f"{ctx}[{i}]")
+    walk(data)
+    if invalid:
+        raise RuntimeError(f"遭遇 JSON 中存在 {len(invalid)} 个未知物种/无效 species 字段；首项={invalid[0]}")
+    if slot_count == 0:
+        raise RuntimeError("没有发现可处理的野生遭遇槽位；拒绝写入")
+    return slot_count
+
+
 def atomic_write_json(target_path, payload):
     serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".wild_tmp_", dir=str(target_path.parent))
@@ -1228,9 +1356,10 @@ def atomic_write_json(target_path, payload):
 # ------------------------------------------------------------
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V6.7")
+    parser = argparse.ArgumentParser(description="Pokeemerald Expansion Wild Randomizer V7.0 Natural Regional Edition")
     parser.add_argument("--seed", type=int, default=RANDOM_SEED)
     parser.add_argument("--dry-run", action="store_true", default=DEFAULT_DRY_RUN)
+    parser.add_argument("--write", action="store_true", help="确认审计后写入 wild_encounters.json")
     parser.add_argument("--report-limit", type=int, default=80)
     parser.add_argument("--export-unassigned", type=str, default=None)
     parser.add_argument("--bst-threshold", type=int, default=HIGH_BST_AUDIT_THRESHOLD)
@@ -1245,7 +1374,7 @@ def main():
     rng = random.Random(seed)
     log(f"Using seed={seed}, dry_run={args.dry_run}, exclude_frlg={EXCLUDE_FRLG}")
 
-    catalog, evolution_targets = build_species_catalog()
+    catalog, evolution_targets, valid_species = build_species_catalog()
     candidates = build_candidates(catalog, evolution_targets)
     pool = WeightedPool(candidates, rng=rng)
 
@@ -1263,13 +1392,21 @@ def main():
         "fallback_tiers": Counter(),
         "env_counts": Counter(),
         "species": Counter(),
+        "region_counts": Counter(),
+        "map_dup_details": [],
     }
+    original_slot_count = validate_encounter_document(data, catalog, valid_species)
     global_used = Counter()
-    walk_and_randomize(data, pool, global_used, stats)
+    map_usage_cache = {}
+    walk_and_randomize(data, pool, global_used, stats, map_usage_cache=map_usage_cache)
 
     log(f"FRLG skipped entries: {stats['frlg_skipped']}")
     if stats["frlg_skipped_maps"]:
         log("Skipped FRLG maps: " + ", ".join(stats["frlg_skipped_maps"][:20]))
+
+    final_slot_count = validate_encounter_document(data, catalog, valid_species)
+    if final_slot_count != original_slot_count:
+        raise RuntimeError("遭遇槽位数量发生变化，拒绝写入")
 
     water_violations = audit_water_slots(data, catalog, exclude_frlg=EXCLUDE_FRLG)
     if water_violations:
@@ -1300,6 +1437,7 @@ def main():
             f"检测到 {len(bst_hits)} 处 BST > {args.bst_threshold} 槽位，已中止写入"
         )
 
+    log(f"Unique species assigned: {len(stats['species'])}/{len(candidates)}; globally repeated species: {sum(1 for n in stats['species'].values() if n > 1)}")
     top30 = stats["species"].most_common(30)
     if top30:
         print("\n========== TOP 30 SPECIES ==========")
@@ -1318,14 +1456,31 @@ def main():
 
     if stats["env_counts"]:
         log("Env counts: " + ", ".join(f"{k}={v}" for k, v in stats["env_counts"].most_common()))
+    if stats["region_counts"]:
+        log("Region contexts: " + ", ".join(f"{k}={v}" for k, v in stats["region_counts"].most_common()))
+    if stats["map_dup_details"]:
+        log("Map duplicate violations: " + json.dumps(stats["map_dup_details"][:30], ensure_ascii=False))
+
+    time_weather = audit_time_weather_support(data)
+    log(f"Day/night schema fields detected: {time_weather['time_fields']}; weather fields detected: {time_weather['weather_fields']}")
+    if not time_weather["time_fields"]:
+        log("INFO: JSON has no recognized time-of-day encounter fields; no unsupported fields were injected.")
+    if not time_weather["weather_fields"]:
+        log("INFO: JSON has no recognized weather encounter fields; runtime weather integration is still required.")
     if stats["fallback_tiers"]:
         log("Fallback tiers: " + ", ".join(f"{k}={v}" for k, v in stats["fallback_tiers"].most_common()))
 
+    if args.write:
+        args.dry_run = False
     if not args.dry_run:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = WILD_FILE.with_suffix(f".bak.{seed}.{stamp}")
         shutil.copy2(WILD_FILE, backup_path)
         atomic_write_json(WILD_FILE, data)
+        # Re-open and validate the serialized file after replacement.
+        with WILD_FILE.open("r", encoding="utf-8") as check_file:
+            check_data = json.load(check_file)
+        validate_encounter_document(check_data, catalog, valid_species)
         log(f"Backup saved to {backup_path.name}, changed={stats['changed']}")
     else:
         log(f"Dry-run finished, changed={stats['changed']}")
